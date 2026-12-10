@@ -1,0 +1,26 @@
+# Local Tuya credentials & wizard dumps (never commit)
+devices.json
+tinytuya.json
+tuya-raw.json
+snapshot.json
+
+# Telemetry & analysis CSV outputs
+logs/
+*.csv
+
+# Python environments & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Environment variables & editor metadata
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

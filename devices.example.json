@@ -1,0 +1,18 @@
+[
+  {
+    "name": "Wipro 16A Plug",
+    "id": "YOUR_DEVICE_ID",
+    "key": "YOUR_16_CHAR_LOCAL_KEY",
+    "ip": "192.168.1.50",
+    "version": "3.3",
+    "dp_map": {
+      "switch": "1",
+      "current_ma": "18",
+      "power_w": "19",
+      "voltage_v": "20",
+      "fault": "26",
+      "power_scale": 10.0,
+      "voltage_scale": 10.0
+    }
+  }
+]
