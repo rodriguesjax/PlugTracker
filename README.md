@@ -85,38 +85,41 @@ If your firmware uses different DP IDs or scales, override them inside the devic
 
 ---
 
-## 3. Recording 10-Second Equipment Telemetry (`tracker.py`)
+## 3. Recording Equipment Telemetry (`tracker.py`)
 
 ### Example: Compare Two Appliances Over 9 Hours Each
 
-Run **Appliance 1** (e.g., Gaming PC) for 9 hours at 10-second intervals with your electricity tariff (e.g., ₹8.50/kWh):
+Run **Appliance 1** (e.g., Gaming PC) for 9 hours at 30-second clock-aligned intervals (`:00` and `:30`) with your electricity tariff (e.g., ₹8.50/kWh):
 ```bash
-python tracker.py --equipment "Gaming_PC" --interval 10 --hours 9 --rate 8.5 --currency Rs
+python tracker.py --equipment "Gaming_PC" --hours 9 --rate 8.5 --currency Rs
 ```
 
 Later, plug **Appliance 2** (e.g., Air Cooler) into the same smart plug and record its 9-hour run:
 ```bash
-python tracker.py --equipment "Air_Cooler" --interval 10 --hours 9 --rate 8.5 --currency Rs
+python tracker.py --equipment "Air_Cooler" --hours 9 --rate 8.5 --currency Rs
 ```
 
-Each run writes a dedicated session file under `logs/`, such as:
-* `logs/gaming_pc_2026-12-10_183000.csv`
-* `logs/air_cooler_2026-12-11_090000.csv`
+By default (`--mode hourly`), each hour is saved in a separate CSV file under `logs/`, such as:
+* `logs/gaming_pc_2026-12-10_18.csv`
+* `logs/gaming_pc_2026-12-10_19.csv`
 
 ### Other Useful Modes
-* **Overnight fixed-speed AC run (30s interval for 9 hours):**
+* **Overnight fixed-speed AC run (30s aligned `:00`/`:30` default interval, hourly CSVs, 9 hours):**
   ```bash
-  python tracker.py --equipment "AC_Night" --interval 30 --hours 9 --rate 8.5 --currency Rs
+  python tracker.py --equipment "AC_Night" --hours 9 --rate 8.5 --currency Rs
   ```
+  Writes one CSV per hour (`logs/ac_night_YYYY-MM-DD_HH.csv`). If a file with the same name already exists, a new file with a seconds suffix is created automatically (e.g., `ac_night_YYYY-MM-DD_HH_MMSS.csv`); pass `--resume` to append instead.
 * **Single reading test:** `python tracker.py --once`
-* **24/7 daily-rotating mode:** `python tracker.py --interval 10` (rotates `logs/<plug>_YYYY-MM-DD.csv` at midnight)
+* **Single contiguous session file (`--mode session`):** `python tracker.py --mode session --equipment "Gaming_PC" --hours 9`
+* **24/7 daily-rotating mode (`--mode daily`):** `python tracker.py --mode daily` (rotates `logs/<plug>_YYYY-MM-DD.csv` at midnight)
 * **Specific plug from multi-plug `devices.json`:** `python tracker.py --device "Wipro 16A Plug" --equipment "Monitor"`
+* **Windows keep-awake:** Continuous runs automatically keep Windows awake (`SetThreadExecutionState`) so idle sleep won't interrupt overnight logging while still allowing the display to turn off (pass `--allow-sleep` to disable).
 
 ### CSV Output Columns
 | Column | Description |
 | :--- | :--- |
 | `Timestamp` | Local ISO-8601 timestamp |
-| `Elapsed_s` | Seconds elapsed since test start (`0.0`, `10.0`, …) for easy curve overlay |
+| `Elapsed_s` | Seconds elapsed since test start (`0.0`, `30.0`, …) for easy curve overlay |
 | `Equipment` | Appliance label (`--equipment` or plug name) |
 | `Switch_State` | `ON` / `OFF` |
 | `Power_W` | Instantaneous active power in Watts |

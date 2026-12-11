@@ -159,6 +159,55 @@ class ConfigAndParsingTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             tracker.poll_device_status(err_client, cfg, use_updatedps=False)
 
+    def test_poll_device_status_drains_async_partial_packets(self) -> None:
+        cfg = tracker.DeviceConfig(
+            name="Plug",
+            device_id="id1",
+            local_key="key1",
+            ip="192.168.1.50",
+            version=3.3,
+            equipment="AC_Night",
+        )
+
+        class PersistentQueueClient:
+            def __init__(self) -> None:
+                self.socket = object()
+                self.connection_timeout = 5.0
+                self.timeout_history: list[float] = []
+                # Queued async frames from updatedps, followed by a racing partial
+                # frame on status(), and the full DP_QUERY reply behind it.
+                self._async_frames: list[dict[str, Any] | None] = [
+                    {"dps": {"19": 8140}},
+                    None,
+                    {"dps": {"1": True, "18": 3598, "19": 8144, "20": 2324, "26": 0}},
+                    None,
+                ]
+                self._status_frames: list[dict[str, Any]] = [
+                    {"dps": {"18": 3595}},
+                ]
+
+            def updatedps(self, _dp_ids: list[int]) -> None:
+                return None
+
+            def set_socketTimeout(self, timeout_s: float) -> None:
+                self.connection_timeout = timeout_s
+                self.timeout_history.append(timeout_s)
+
+            def receive(self) -> dict[str, Any] | None:
+                return self._async_frames.pop(0) if self._async_frames else None
+
+            def status(self) -> dict[str, Any]:
+                return self._status_frames.pop(0)
+
+        client = PersistentQueueClient()
+        raw = tracker.poll_device_status(client, cfg, use_updatedps=True, settle_delay=0.0)
+        self.assertEqual(
+            raw["dps"],
+            {"1": True, "18": 3598, "19": 8144, "20": 2324, "26": 0},
+        )
+        self.assertEqual(client.connection_timeout, 5.0)
+        self.assertEqual(client.timeout_history, [0.05, 5.0, 0.25, 5.0])
+
 
 class LoggerAndIntegrationTests(unittest.TestCase):
     def test_session_mode_1000w_for_one_hour_and_midnight_continuity(self) -> None:
@@ -226,13 +275,14 @@ class LoggerAndIntegrationTests(unittest.TestCase):
             self.assertEqual(logger_obj.written_files[0].name, "fridge_2026-12-10.csv")
             self.assertEqual(logger_obj.written_files[1].name, "fridge_2026-12-11.csv")
 
-            # Re-open same day file and ensure cumulative continues from previous 2 Wh (0.002 kWh)
+            # Re-open same day file with resume_existing=True and ensure cumulative continues
             resumed = tracker.DeviceSessionLogger(
                 equipment="Fridge",
                 log_dir=log_dir,
                 mode="daily",
                 start_time=t3 + timedelta(seconds=10),
                 start_mono=100.0,
+                resume_existing=True,
             )
             resumed.record(
                 tracker.TelemetryReading(t3 + timedelta(seconds=10), "ON", 360.0, 1600, 230.0),
@@ -244,6 +294,105 @@ class LoggerAndIntegrationTests(unittest.TestCase):
             )
             resumed.close()
             self.assertAlmostEqual(stats["cumulative_kwh"], 0.003, places=6)
+
+    def test_hourly_mode_rotates_each_hour_and_resumes_cumulative(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            t1 = datetime(2026, 12, 10, 23, 59, 30, tzinfo=IST)
+            t2 = datetime(2026, 12, 11, 0, 0, 0, tzinfo=IST)
+            t3 = datetime(2026, 12, 11, 0, 0, 30, tzinfo=IST)
+
+            logger_obj = tracker.DeviceSessionLogger(
+                equipment="AC_Night",
+                log_dir=log_dir,
+                mode="hourly",
+                start_time=t1,
+                start_mono=0.0,
+            )
+            logger_obj.record(tracker.TelemetryReading(t1, "ON", 1200.0, 5200, 230.0), 0.0)
+            logger_obj.record(tracker.TelemetryReading(t2, "ON", 1200.0, 5200, 230.0), 30.0)
+            logger_obj.record(tracker.TelemetryReading(t3, "ON", 1200.0, 5200, 230.0), 60.0)
+            logger_obj.close()
+
+            self.assertEqual(len(logger_obj.written_files), 2)
+            self.assertEqual(logger_obj.written_files[0].name, "ac_night_2026-12-10_23.csv")
+            self.assertEqual(logger_obj.written_files[1].name, "ac_night_2026-12-11_00.csv")
+
+            # By default, restarting in the same hour creates a new file with a seconds suffix
+            new_run = tracker.DeviceSessionLogger(
+                equipment="AC_Night",
+                log_dir=log_dir,
+                mode="hourly",
+                start_time=t3 + timedelta(seconds=30),
+                start_mono=100.0,
+            )
+            new_run.record(
+                tracker.TelemetryReading(t3 + timedelta(seconds=30), "ON", 1200.0, 5200, 230.0),
+                100.0,
+            )
+            new_stats = new_run.record(
+                tracker.TelemetryReading(t3 + timedelta(seconds=60), "ON", 1200.0, 5200, 230.0),
+                130.0,
+            )
+            new_run.close()
+            self.assertEqual(new_run.written_files[0].name, "ac_night_2026-12-11_00_0100.csv")
+            self.assertAlmostEqual(new_stats["cumulative_kwh"], 0.01, places=6)
+
+            # With resume_existing=True, reopening continues from previous 20 Wh (0.020 kWh)
+            resumed = tracker.DeviceSessionLogger(
+                equipment="AC_Night",
+                log_dir=log_dir,
+                mode="hourly",
+                start_time=t3 + timedelta(seconds=30),
+                start_mono=100.0,
+                resume_existing=True,
+            )
+            resumed.record(
+                tracker.TelemetryReading(t3 + timedelta(seconds=30), "ON", 1200.0, 5200, 230.0),
+                100.0,
+            )
+            stats = resumed.record(
+                tracker.TelemetryReading(t3 + timedelta(seconds=60), "ON", 1200.0, 5200, 230.0),
+                130.0,
+            )
+            resumed.close()
+            self.assertEqual(resumed.written_files[0].name, "ac_night_2026-12-11_00.csv")
+            self.assertAlmostEqual(stats["cumulative_kwh"], 0.03, places=6)
+
+    def test_clock_alignment_snaps_30s_boundaries_to_00_and_30(self) -> None:
+        t_a = datetime(2026, 12, 10, 23, 48, 17, 400_000, tzinfo=IST)
+        next_a = tracker.next_aligned_wall_time(t_a, 30.0)
+        self.assertEqual(next_a, datetime(2026, 12, 10, 23, 48, 30, tzinfo=IST))
+
+        next_b = tracker.next_aligned_wall_time(next_a, 30.0)
+        self.assertEqual(next_b, datetime(2026, 12, 10, 23, 49, 0, tzinfo=IST))
+
+        t_end = datetime(2026, 12, 10, 23, 59, 30, 100_000, tzinfo=IST)
+        next_c = tracker.next_aligned_wall_time(t_end, 30.0)
+        self.assertEqual(next_c, datetime(2026, 12, 11, 0, 0, 0, tzinfo=IST))
+
+    def test_keep_system_awake_sets_and_restores_execution_state(self) -> None:
+        calls: list[int] = []
+
+        def fake_set_state(flags: int) -> int:
+            calls.append(flags)
+            return tracker.ES_CONTINUOUS
+
+        with tracker.keep_system_awake(enabled=True, set_state_fn=fake_set_state) as active:
+            self.assertTrue(active)
+        self.assertEqual(
+            calls,
+            [tracker.ES_CONTINUOUS | tracker.ES_SYSTEM_REQUIRED, tracker.ES_CONTINUOUS],
+        )
+
+        disabled_calls: list[int] = []
+        with tracker.keep_system_awake(enabled=False, set_state_fn=disabled_calls.append) as active:
+            self.assertFalse(active)
+        self.assertEqual(disabled_calls, [])
+
+        if sys.platform == "win32":
+            with tracker.keep_system_awake(enabled=True) as active:
+                self.assertTrue(active)
 
     def test_gap_guard_skips_oversized_outage_integration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -477,6 +626,11 @@ class AnalyzerTests(unittest.TestCase):
             self.assertAlmostEqual(windowed[0].total_kwh, 0.1, places=4)
 
     def test_cli_parsers_accept_expected_flags(self) -> None:
+        defaults = tracker.build_arg_parser().parse_args([])
+        self.assertEqual(defaults.interval, 30.0)
+        self.assertEqual(defaults.mode, "hourly")
+        self.assertFalse(defaults.allow_sleep)
+
         t_args = tracker.build_arg_parser().parse_args(
             ["--equipment", "AC", "--interval", "10", "--hours", "9", "--rate", "8.5"]
         )

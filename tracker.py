@@ -6,13 +6,18 @@ import argparse
 import csv
 import json
 import logging
+import math
 import re
+import select
 import signal
+import socket
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
@@ -36,6 +41,55 @@ FAULT_LABELS: tuple[str, ...] = (
     "ls_vol",
     "ls_pow",
 )
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+
+@contextmanager
+def keep_system_awake(
+    enabled: bool = True,
+    set_state_fn: Callable[[int], int] | None = None,
+) -> Iterator[bool]:
+    """Prevent Windows idle sleep while running without blocking display off."""
+    if not enabled:
+        yield False
+        return
+
+    if set_state_fn is None:
+        if sys.platform != "win32":
+            yield False
+            return
+        try:
+            import ctypes
+
+            set_state = ctypes.windll.kernel32.SetThreadExecutionState
+            set_state.argtypes = [ctypes.c_uint32]
+            set_state.restype = ctypes.c_uint32
+            set_state_fn = set_state
+        except Exception as exc:
+            LOGGER.warning("Could not enable Windows keep-awake: %s", exc)
+            yield False
+            return
+
+    try:
+        prev = set_state_fn(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        if prev == 0:
+            LOGGER.warning("Windows SetThreadExecutionState returned 0; keep-awake inactive.")
+            yield False
+            return
+    except Exception as exc:
+        LOGGER.warning("Failed to enable Windows keep-awake: %s", exc)
+        yield False
+        return
+
+    try:
+        yield True
+    finally:
+        try:
+            set_state_fn(ES_CONTINUOUS)
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)
@@ -242,6 +296,52 @@ def create_outlet_client(cfg: DeviceConfig) -> Any:
     return client
 
 
+def _core_dp_keys(dp_map: dict[str, Any]) -> set[str]:
+    """Return the primary telemetry DP keys expected in a full status packet."""
+    return {
+        str(dp_map.get("switch", "1")),
+        str(dp_map.get("current_ma", "18")),
+        str(dp_map.get("power_w", "19")),
+        str(dp_map.get("voltage_v", "20")),
+    }
+
+
+def _drain_queued_dps(
+    client: Any,
+    timeout_s: float = 0.05,
+    max_frames: int = 8,
+    check_readable: bool = True,
+) -> dict[str, Any]:
+    """Read and merge buffered async DP push frames from a persistent socket."""
+    if not (hasattr(client, "receive") and hasattr(client, "set_socketTimeout")):
+        return {}
+    sock = getattr(client, "socket", None)
+    if sock is None:
+        return {}
+
+    merged: dict[str, Any] = {}
+    prev_timeout = getattr(client, "connection_timeout", 5.0)
+    try:
+        client.set_socketTimeout(timeout_s)
+        for _ in range(max_frames):
+            if check_readable and isinstance(sock, socket.socket):
+                readable, _, _ = select.select([sock], [], [], 0.0)
+                if not readable:
+                    break
+            try:
+                pkt = client.receive()
+            except Exception:
+                break
+            if not isinstance(pkt, dict) or "Error" in pkt:
+                break
+            dps = pkt.get("dps")
+            if isinstance(dps, dict):
+                merged.update(dps)
+    finally:
+        client.set_socketTimeout(prev_timeout)
+    return merged
+
+
 def poll_device_status(
     client: Any,
     cfg: DeviceConfig,
@@ -249,7 +349,7 @@ def poll_device_status(
     settle_delay: float = 1.0,
     wait_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Optionally refresh energy registers and read current DPs from the plug."""
+    """Optionally refresh energy registers and read a complete DP status frame."""
     if use_updatedps:
         dp_ids = [
             int(cfg.dp_map.get("current_ma", 18)),
@@ -260,27 +360,55 @@ def poll_device_status(
         if settle_delay > 0:
             wait_fn(settle_delay)
 
+    # Flush unsolicited single-DP push frames queued during updatedps/settle_delay
+    # so status() reads the fresh DP_QUERY reply rather than a stale partial packet.
+    supports_drain = (
+        hasattr(client, "receive")
+        and hasattr(client, "set_socketTimeout")
+        and getattr(client, "socket", None) is not None
+    )
+    pre_dps = _drain_queued_dps(client, timeout_s=0.05, max_frames=8, check_readable=True) if supports_drain else {}
+
     data = client.status()
     if not isinstance(data, dict) or "Error" in data or "dps" not in data:
         raise RuntimeError(f"Device error for '{cfg.name}': {data}")
-    return data
+
+    merged_dps = dict(pre_dps)
+    if isinstance(data.get("dps"), dict):
+        merged_dps.update(data["dps"])
+
+    core_keys = _core_dp_keys(cfg.dp_map)
+    if supports_drain and not core_keys.issubset(merged_dps.keys()):
+        post_dps = _drain_queued_dps(client, timeout_s=0.25, max_frames=4, check_readable=False)
+        merged_dps.update(post_dps)
+        if not core_keys.issubset(merged_dps.keys()):
+            retry_data = client.status()
+            if isinstance(retry_data, dict) and "Error" not in retry_data and isinstance(retry_data.get("dps"), dict):
+                merged_dps.update(retry_data["dps"])
+
+    result = dict(data)
+    result["dps"] = merged_dps
+    return result
 
 
 class DeviceSessionLogger:
-    """Writes telemetry CSVs with trapezoidal Wh/kWh integration and daily/session rotation."""
+    """Writes telemetry CSVs with trapezoidal Wh/kWh integration and file rotation."""
 
     def __init__(
         self,
         equipment: str,
         log_dir: Path,
-        mode: str = "session",
+        mode: str = "hourly",
         rate: float | None = None,
         start_time: datetime | None = None,
         start_mono: float | None = None,
         max_gap_seconds: float = 300.0,
+        resume_existing: bool = False,
     ) -> None:
-        if mode not in ("session", "daily"):
-            raise ValueError(f"Unsupported mode '{mode}'; expected 'session' or 'daily'.")
+        if mode not in ("hourly", "session", "daily"):
+            raise ValueError(
+                f"Unsupported mode '{mode}'; expected 'hourly', 'session', or 'daily'."
+            )
 
         self.equipment = equipment
         self.slug = slugify_equipment(equipment)
@@ -290,12 +418,14 @@ class DeviceSessionLogger:
         self.start_time = start_time or datetime.now().astimezone()
         self.start_mono = time.monotonic() if start_mono is None else start_mono
         self.max_gap_seconds = max_gap_seconds
+        self.resume_existing = resume_existing
 
         self.written_files: list[Path] = []
         self.sample_count = 0
         self._cumulative_wh = 0.0
         self._prev_ts: datetime | None = None
         self._prev_power_w: float | None = None
+        self._current_base_path: Path | None = None
         self._current_path: Path | None = None
         self._handle: Any = None
         self._writer: Any = None
@@ -315,6 +445,8 @@ class DeviceSessionLogger:
     def _target_path(self, dt: datetime) -> Path:
         if self.mode == "session":
             return self.log_dir / f"{self.slug}_{self.start_time.strftime('%Y-%m-%d_%H%M%S')}.csv"
+        if self.mode == "hourly":
+            return self.log_dir / f"{self.slug}_{dt.strftime('%Y-%m-%d_%H')}.csv"
         return self.log_dir / f"{self.slug}_{dt.strftime('%Y-%m-%d')}.csv"
 
     def _restore_daily_cumulative(self, csv_path: Path) -> None:
@@ -335,9 +467,33 @@ class DeviceSessionLogger:
         except OSError as exc:
             LOGGER.warning("Could not resume cumulative total from '%s': %s", csv_path, exc)
 
+    def _unique_path_with_seconds(self, base_target: Path, dt: datetime) -> Path:
+        """Append a seconds-precision suffix if base_target already exists on disk."""
+        if self.mode == "hourly":
+            suffix = dt.strftime("%M%S")
+        elif self.mode == "daily":
+            suffix = dt.strftime("%H%M%S")
+        else:
+            suffix = ""
+
+        if suffix:
+            candidate = base_target.with_name(f"{base_target.stem}_{suffix}{base_target.suffix}")
+            if not candidate.exists():
+                return candidate
+            stem_with_suffix = f"{base_target.stem}_{suffix}"
+        else:
+            stem_with_suffix = base_target.stem
+
+        counter = 2
+        while True:
+            candidate = base_target.with_name(f"{stem_with_suffix}_{counter}{base_target.suffix}")
+            if not candidate.exists():
+                return candidate
+            counter += 1
+
     def _ensure_open(self, dt: datetime) -> None:
-        target = self._target_path(dt)
-        if self._current_path == target and self._handle is not None:
+        base_target = self._target_path(dt)
+        if self._current_base_path == base_target and self._handle is not None:
             return
 
         if self._handle is not None:
@@ -345,10 +501,19 @@ class DeviceSessionLogger:
             self._handle = None
             self._writer = None
 
-        target.parent.mkdir(parents=True, exist_ok=True)
+        base_target.parent.mkdir(parents=True, exist_ok=True)
+        target = base_target
+        if not self.resume_existing and target.exists():
+            target = self._unique_path_with_seconds(base_target, dt)
+
         is_new_or_empty = (not target.exists()) or target.stat().st_size == 0
 
-        if not is_new_or_empty and self.mode == "daily" and self.sample_count == 0:
+        if (
+            not is_new_or_empty
+            and self.resume_existing
+            and self.mode in ("hourly", "daily")
+            and self.sample_count == 0
+        ):
             self._restore_daily_cumulative(target)
 
         handle = target.open("a", encoding="utf-8", newline="")
@@ -375,6 +540,7 @@ class DeviceSessionLogger:
 
         self._handle = handle
         self._writer = writer
+        self._current_base_path = base_target
         self._current_path = target
         if target not in self.written_files:
             self.written_files.append(target)
@@ -530,25 +696,100 @@ def _format_live_line(
     )
 
 
+def next_aligned_wall_time(now_dt: datetime, interval: float) -> datetime:
+    """Return the next local wall-clock time aligned to interval from local midnight."""
+    day_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    elapsed_today = (now_dt - day_start).total_seconds()
+    next_slot = (math.floor(elapsed_today / interval) + 1.0) * interval
+    return day_start + timedelta(seconds=next_slot)
+
+
+def round_to_nearest_second(dt: datetime) -> datetime:
+    """Round a datetime to the nearest whole second."""
+    base = dt.replace(microsecond=0)
+    return base + timedelta(seconds=1) if dt.microsecond >= 500_000 else base
+
+
 def run_tracker(
     devices: list[DeviceConfig],
-    interval: float = 10.0,
+    interval: float = 30.0,
     hours: float | None = None,
     log_dir: Path = Path("logs"),
-    mode: str = "session",
+    mode: str = "hourly",
     rate: float | None = None,
     currency: str = "Rs",
     max_gap_seconds: float = 300.0,
     use_updatedps: bool = True,
     settle_delay: float = 1.0,
     once: bool = False,
+    align_clock: bool | None = None,
+    resume_existing: bool = False,
+    keep_awake: bool = True,
     stop_event: threading.Event | None = None,
     client_factory: Callable[[DeviceConfig], Any] = create_outlet_client,
 ) -> dict[str, DeviceSessionLogger]:
-    """Run drift-compensated telemetry polling loop across configured devices."""
+    """Run drift-compensated or clock-aligned telemetry polling across configured devices."""
+    with ExitStack() as stack:
+        stack.enter_context(keep_system_awake(enabled=keep_awake and not once))
+        return _run_tracker_loop(
+            devices=devices,
+            interval=interval,
+            hours=hours,
+            log_dir=log_dir,
+            mode=mode,
+            rate=rate,
+            currency=currency,
+            max_gap_seconds=max_gap_seconds,
+            use_updatedps=use_updatedps,
+            settle_delay=settle_delay,
+            once=once,
+            align_clock=align_clock,
+            resume_existing=resume_existing,
+            stop_event=stop_event,
+            client_factory=client_factory,
+        )
+
+
+def _run_tracker_loop(
+    devices: list[DeviceConfig],
+    interval: float,
+    hours: float | None,
+    log_dir: Path,
+    mode: str,
+    rate: float | None,
+    currency: str,
+    max_gap_seconds: float,
+    use_updatedps: bool,
+    settle_delay: float,
+    once: bool,
+    align_clock: bool | None,
+    resume_existing: bool,
+    stop_event: threading.Event | None,
+    client_factory: Callable[[DeviceConfig], Any],
+) -> dict[str, DeviceSessionLogger]:
+    """Execute the polling loop while keep-awake context is active."""
     stop_flag = stop_event or threading.Event()
+    use_clock_align = (interval >= 1.0 and not once) if align_clock is None else align_clock
+    lead_seconds = min(settle_delay, max(0.0, interval - 0.5)) if use_updatedps else 0.0
+
     start_dt = datetime.now().astimezone()
     start_mono = time.monotonic()
+    target_dt: datetime | None = None
+    target_mono: float | None = None
+
+    if use_clock_align:
+        target_dt = next_aligned_wall_time(start_dt, interval)
+        if (target_dt - start_dt).total_seconds() < max(0.2, lead_seconds * 0.5):
+            target_dt = target_dt + timedelta(seconds=interval)
+        wake_wait = (target_dt.timestamp() - lead_seconds) - time.time()
+        if wake_wait > 1.0:
+            print(f"Aligning first sample to {target_dt.strftime('%H:%M:%S')} (waiting {wake_wait:.1f}s)...")
+        if wake_wait > 0:
+            stop_flag.wait(wake_wait)
+        start_dt = target_dt
+        start_mono = time.monotonic() + max(0.0, target_dt.timestamp() - time.time())
+        target_mono = start_mono
+
     deadline_mono = (start_mono + hours * 3600.0) if hours is not None else None
 
     loggers: dict[str, DeviceSessionLogger] = {
@@ -560,6 +801,7 @@ def run_tracker(
             start_time=start_dt,
             start_mono=start_mono,
             max_gap_seconds=max_gap_seconds,
+            resume_existing=resume_existing,
         )
         for cfg in devices
     }
@@ -582,11 +824,21 @@ def run_tracker(
                         use_updatedps=use_updatedps,
                         settle_delay=settle_delay,
                     )
-                    sample_mono = time.monotonic()
+                    raw_now = datetime.now().astimezone()
+                    mono_now = time.monotonic()
+                    if use_clock_align and target_dt is not None and target_mono is not None:
+                        skew = abs((raw_now - target_dt).total_seconds())
+                        snap_tol = min(0.8, interval * 0.4)
+                        reading_ts = target_dt if skew <= snap_tol else round_to_nearest_second(raw_now)
+                        sample_mono = target_mono if skew <= snap_tol else mono_now
+                    else:
+                        reading_ts = raw_now
+                        sample_mono = mono_now
+
                     reading = parse_dps(
                         raw.get("dps", {}),
                         cfg.dp_map,
-                        timestamp=datetime.now().astimezone(),
+                        timestamp=reading_ts,
                     )
                     stats = loggers[cfg.device_id].record(reading, sample_mono=sample_mono)
                     print(_format_live_line(cfg, reading, stats, currency))
@@ -606,13 +858,28 @@ def run_tracker(
             if deadline_mono is not None and now_mono >= deadline_mono:
                 break
 
-            next_tick += interval
-            if next_tick < now_mono:
-                # Skip missed schedules rather than bursting polls after an outage.
-                next_tick = now_mono + interval
-            sleep_for = next_tick - now_mono
-            if deadline_mono is not None:
-                sleep_for = min(sleep_for, max(0.0, deadline_mono - now_mono))
+            if use_clock_align and target_dt is not None:
+                now_dt = datetime.now().astimezone()
+                next_target = next_aligned_wall_time(
+                    max(now_dt, target_dt + timedelta(seconds=0.1)),
+                    interval,
+                )
+                if (next_target - now_dt).total_seconds() < max(0.2, lead_seconds * 0.5):
+                    next_target = next_target + timedelta(seconds=interval)
+                target_dt = next_target
+                target_mono = time.monotonic() + (target_dt.timestamp() - time.time())
+                if deadline_mono is not None and target_mono > deadline_mono + 0.5:
+                    break
+                sleep_for = (target_dt.timestamp() - lead_seconds) - time.time()
+            else:
+                next_tick += interval
+                if next_tick < now_mono:
+                    # Skip missed schedules rather than bursting polls after an outage.
+                    next_tick = now_mono + interval
+                sleep_for = next_tick - now_mono
+                if deadline_mono is not None:
+                    sleep_for = min(sleep_for, max(0.0, deadline_mono - now_mono))
+
             if sleep_for > 0:
                 stop_flag.wait(sleep_for)
     finally:
@@ -650,8 +917,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--interval",
         type=float,
-        default=10.0,
-        help="Polling interval in seconds (default: 10.0; 30.0 recommended for AC runs).",
+        default=30.0,
+        help="Polling interval in seconds (default: 30.0, aligned to whole clock seconds).",
     )
     parser.add_argument(
         "--hours",
@@ -661,9 +928,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["session", "daily"],
-        default=None,
-        help="CSV rotation mode (default: session when --equipment/--hours is set, else daily).",
+        choices=["hourly", "session", "daily"],
+        default="hourly",
+        help="CSV rotation mode: hourly (default), session, or daily.",
     )
     parser.add_argument(
         "--rate",
@@ -704,6 +971,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--once",
         action="store_true",
         help="Poll each selected plug once and exit.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Append to an existing matching CSV instead of creating a new file with a seconds suffix.",
+    )
+    parser.add_argument(
+        "--allow-sleep",
+        action="store_true",
+        help="Allow Windows to sleep while idle (disables automatic keep-awake during tracking).",
     )
     parser.add_argument(
         "--inspect",
@@ -755,7 +1032,7 @@ def main(argv: list[str] | None = None) -> int:
             settle_delay=args.settle_delay,
         )
 
-    mode = args.mode or ("session" if (args.equipment or args.hours is not None) else "daily")
+    mode = args.mode
     stop_event = threading.Event()
 
     def _handle_signal(_signum: int, _frame: Any) -> None:
@@ -772,6 +1049,8 @@ def main(argv: list[str] | None = None) -> int:
         f"PlugTracker started ({mode} mode, interval={args.interval:g}s) for: "
         + ", ".join(f"{d.equipment} [{d.ip}, v{d.version}]" for d in devices)
     )
+    if sys.platform == "win32" and not args.once and not args.allow_sleep:
+        print("Windows keep-awake active (system sleep paused until tracking stops; monitor may still turn off).")
 
     started_mono = time.monotonic()
     loggers = run_tracker(
@@ -786,6 +1065,8 @@ def main(argv: list[str] | None = None) -> int:
         use_updatedps=not args.no_updatedps,
         settle_delay=args.settle_delay,
         once=args.once,
+        resume_existing=args.resume,
+        keep_awake=not args.allow_sleep,
         stop_event=stop_event,
     )
     elapsed_min = (time.monotonic() - started_mono) / 60.0
