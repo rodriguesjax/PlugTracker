@@ -44,52 +44,316 @@ FAULT_LABELS: tuple[str, ...] = (
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
+
+POWER_REQUEST_CONTEXT_VERSION = 0
+POWER_REQUEST_CONTEXT_SIMPLE_STRING = 0x1
+POWER_REQUEST_DISPLAY_REQUIRED = 0
+POWER_REQUEST_SYSTEM_REQUIRED = 1
+POWER_REQUEST_EXECUTION_REQUIRED = 3
+
+
+def _load_windows_kernel32() -> Any:
+    """Return a private kernel32 WinDLL handle with Win32 power APIs configured."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _DetailedReason(ctypes.Structure):
+        _fields_ = [
+            ("LocalizedReasonModule", wintypes.HMODULE),
+            ("LocalizedReasonId", wintypes.ULONG),
+            ("ReasonStringCount", wintypes.ULONG),
+            ("ReasonStrings", ctypes.POINTER(wintypes.LPWSTR)),
+        ]
+
+    class _ReasonUnion(ctypes.Union):
+        _fields_ = [
+            ("Detailed", _DetailedReason),
+            ("SimpleReasonString", wintypes.LPWSTR),
+        ]
+
+    class _ReasonContext(ctypes.Structure):
+        _fields_ = [
+            ("Version", wintypes.ULONG),
+            ("Flags", wintypes.DWORD),
+            ("Reason", _ReasonUnion),
+        ]
+
+    class _SystemPowerStatus(ctypes.Structure):
+        _fields_ = [
+            ("ACLineStatus", ctypes.c_ubyte),
+            ("BatteryFlag", ctypes.c_ubyte),
+            ("BatteryLifePercent", ctypes.c_ubyte),
+            ("SystemStatusFlag", ctypes.c_ubyte),
+            ("BatteryLifeTime", wintypes.DWORD),
+            ("BatteryFullLifeTime", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.SetThreadExecutionState.argtypes = [ctypes.c_uint32]
+    kernel32.SetThreadExecutionState.restype = ctypes.c_uint32
+    kernel32.PowerCreateRequest.argtypes = [ctypes.POINTER(_ReasonContext)]
+    kernel32.PowerCreateRequest.restype = wintypes.HANDLE
+    kernel32.PowerSetRequest.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    kernel32.PowerSetRequest.restype = wintypes.BOOL
+    kernel32.PowerClearRequest.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    kernel32.PowerClearRequest.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.GetSystemPowerStatus.argtypes = [ctypes.POINTER(_SystemPowerStatus)]
+    kernel32.GetSystemPowerStatus.restype = wintypes.BOOL
+    kernel32._ReasonContext = _ReasonContext
+    kernel32._SystemPowerStatus = _SystemPowerStatus
+    return kernel32
+
+
+def get_windows_ac_online(kernel32: Any | None = None) -> bool | None:
+    """Return True if on AC power, False if on battery, or None if unavailable."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+
+    try:
+        k32 = kernel32 or _load_windows_kernel32()
+        status = k32._SystemPowerStatus()
+        if not k32.GetSystemPowerStatus(ctypes.byref(status)):
+            return None
+        if status.ACLineStatus == 1:
+            return True
+        if status.ACLineStatus == 0:
+            return False
+    except Exception:
+        return None
+    return None
+
+
+class _WindowsPowerRequest:
+    """Wrapper around Win32 PowerCreateRequest / PowerSetRequest handles."""
+
+    def __init__(
+        self,
+        reason: str = "PlugTracker smart plug telemetry logging",
+        kernel32: Any | None = None,
+    ) -> None:
+        self.reason = reason
+        self._kernel32 = kernel32
+        self._handle: Any = None
+        self._active_types: list[int] = []
+
+    def acquire(self, display_required: bool = False) -> bool:
+        """Create and activate a Windows power request handle."""
+        if sys.platform != "win32":
+            return False
+        import ctypes
+
+        k32 = self._kernel32 or _load_windows_kernel32()
+        self._kernel32 = k32
+        ctx = k32._ReasonContext(
+            Version=POWER_REQUEST_CONTEXT_VERSION,
+            Flags=POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+        )
+        ctx.Reason.SimpleReasonString = self.reason
+        handle = k32.PowerCreateRequest(ctypes.byref(ctx))
+        invalid_handle = ctypes.c_void_p(-1).value
+        if not handle or handle == invalid_handle:
+            return False
+
+        self._handle = handle
+        self._active_types = []
+        requested = [POWER_REQUEST_SYSTEM_REQUIRED, POWER_REQUEST_EXECUTION_REQUIRED]
+        if display_required:
+            requested.append(POWER_REQUEST_DISPLAY_REQUIRED)
+
+        for req_type in requested:
+            if k32.PowerSetRequest(handle, req_type):
+                self._active_types.append(req_type)
+
+        if not self._active_types:
+            self.release()
+            return False
+        return True
+
+    def release(self) -> None:
+        """Clear any active requests and close the Win32 handle."""
+        if self._handle is None or self._kernel32 is None:
+            return
+        try:
+            for req_type in self._active_types:
+                try:
+                    self._kernel32.PowerClearRequest(self._handle, req_type)
+                except Exception:
+                    pass
+        finally:
+            try:
+                self._kernel32.CloseHandle(self._handle)
+            except Exception:
+                pass
+            self._handle = None
+            self._active_types = []
+
+
+class KeepAwakeManager:
+    """Maintains and refreshes Windows keep-awake state across polls and wakeups."""
+
+    def __init__(
+        self,
+        enabled: bool = True,
+        keep_display_on: bool = False,
+        set_state_fn: Callable[[int], int] | None = None,
+        power_request_factory: Callable[[], Any] | None = None,
+        ac_status_fn: Callable[[], bool | None] | None = None,
+    ) -> None:
+        self.enabled = enabled
+        self.keep_display_on = keep_display_on
+        self.flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | (ES_DISPLAY_REQUIRED if keep_display_on else 0)
+        self.active = False
+
+        self._set_state_fn = set_state_fn
+        self._power_request_factory = power_request_factory
+        self._ac_status_fn = ac_status_fn
+        self._owns_win32_apis = set_state_fn is None
+        self._power_request: Any = None
+        self._last_ac_online: bool | None = None
+
+    def _init_win32_defaults(self) -> bool:
+        if self._set_state_fn is not None:
+            return True
+        if sys.platform != "win32":
+            return False
+        try:
+            k32 = _load_windows_kernel32()
+            self._set_state_fn = k32.SetThreadExecutionState
+            if self._power_request_factory is None:
+                self._power_request_factory = lambda: _WindowsPowerRequest(kernel32=k32)
+            if self._ac_status_fn is None:
+                self._ac_status_fn = lambda: get_windows_ac_online(kernel32=k32)
+            return True
+        except Exception as exc:
+            LOGGER.warning("Could not enable Windows keep-awake: %s", exc)
+            return False
+
+    def _acquire_power_request(self) -> None:
+        if self._power_request_factory is None:
+            return
+        self._release_power_request()
+        try:
+            req = self._power_request_factory()
+            if req is not None and req.acquire(display_required=self.keep_display_on):
+                self._power_request = req
+        except Exception as exc:
+            LOGGER.debug("PowerCreateRequest unavailable; using SetThreadExecutionState only: %s", exc)
+
+    def _release_power_request(self) -> None:
+        if self._power_request is not None:
+            try:
+                self._power_request.release()
+            except Exception:
+                pass
+            self._power_request = None
+
+    def _check_power_source(self, initial: bool) -> bool:
+        if self._ac_status_fn is None:
+            return False
+        try:
+            ac_online = self._ac_status_fn()
+        except Exception:
+            return False
+
+        reconnected = False
+        if initial:
+            if ac_online is False:
+                LOGGER.warning(
+                    "Laptop is on battery (DC); Windows Modern Standby terminates keep-awake "
+                    "requests ~5 min after sleep timeout. Plug in AC power for uninterrupted runs."
+                )
+        else:
+            if self._last_ac_online is not False and ac_online is False:
+                LOGGER.warning(
+                    "AC power unplugged (running on battery); Windows Modern Standby may sleep "
+                    "~5 min after screen/sleep timeout."
+                )
+            elif self._last_ac_online is False and ac_online is True:
+                LOGGER.info("AC power restored; refreshing Windows keep-awake requests.")
+                reconnected = True
+
+        self._last_ac_online = ac_online
+        return reconnected
+
+    def activate(self) -> bool:
+        """Enable keep-awake execution state and optional Win32 power request."""
+        if not self.enabled:
+            self.active = False
+            return False
+        if not self._init_win32_defaults():
+            self.active = False
+            return False
+        assert self._set_state_fn is not None
+
+        try:
+            prev = self._set_state_fn(self.flags)
+            if prev == 0:
+                LOGGER.warning("Windows SetThreadExecutionState returned 0; keep-awake inactive.")
+                self.active = False
+                return False
+        except Exception as exc:
+            LOGGER.warning("Failed to enable Windows keep-awake: %s", exc)
+            self.active = False
+            return False
+
+        self.active = True
+        self._acquire_power_request()
+        self._check_power_source(initial=True)
+        return True
+
+    def refresh(self, recreate_request: bool = False) -> bool:
+        """Re-assert execution state in case Windows cleared it on sleep/battery limits."""
+        if not self.active or self._set_state_fn is None:
+            return False
+        try:
+            prev = self._set_state_fn(self.flags)
+            if prev == 0:
+                LOGGER.warning("Windows SetThreadExecutionState returned 0 during refresh.")
+                return False
+        except Exception as exc:
+            LOGGER.warning("Failed to refresh Windows keep-awake: %s", exc)
+            return False
+
+        ac_restored = self._check_power_source(initial=False)
+        if recreate_request or ac_restored:
+            self._acquire_power_request()
+        return True
+
+    def deactivate(self) -> None:
+        """Restore normal Windows sleep behavior and release any power request."""
+        self._release_power_request()
+        if self.active and self._set_state_fn is not None:
+            try:
+                self._set_state_fn(ES_CONTINUOUS)
+            except Exception:
+                pass
+        self.active = False
+
+    def __enter__(self) -> KeepAwakeManager:
+        self.activate()
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.deactivate()
 
 
 @contextmanager
 def keep_system_awake(
     enabled: bool = True,
     set_state_fn: Callable[[int], int] | None = None,
+    keep_display_on: bool = False,
 ) -> Iterator[bool]:
-    """Prevent Windows idle sleep while running without blocking display off."""
-    if not enabled:
-        yield False
-        return
-
-    if set_state_fn is None:
-        if sys.platform != "win32":
-            yield False
-            return
-        try:
-            import ctypes
-
-            set_state = ctypes.windll.kernel32.SetThreadExecutionState
-            set_state.argtypes = [ctypes.c_uint32]
-            set_state.restype = ctypes.c_uint32
-            set_state_fn = set_state
-        except Exception as exc:
-            LOGGER.warning("Could not enable Windows keep-awake: %s", exc)
-            yield False
-            return
-
-    try:
-        prev = set_state_fn(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
-        if prev == 0:
-            LOGGER.warning("Windows SetThreadExecutionState returned 0; keep-awake inactive.")
-            yield False
-            return
-    except Exception as exc:
-        LOGGER.warning("Failed to enable Windows keep-awake: %s", exc)
-        yield False
-        return
-
-    try:
-        yield True
-    finally:
-        try:
-            set_state_fn(ES_CONTINUOUS)
-        except Exception:
-            pass
+    """Prevent Windows idle sleep while running without blocking display off by default."""
+    with KeepAwakeManager(
+        enabled=enabled,
+        keep_display_on=keep_display_on,
+        set_state_fn=set_state_fn,
+    ) as manager:
+        yield manager.active
 
 
 @dataclass(frozen=True)
@@ -725,12 +989,18 @@ def run_tracker(
     align_clock: bool | None = None,
     resume_existing: bool = False,
     keep_awake: bool = True,
+    keep_display_on: bool = False,
     stop_event: threading.Event | None = None,
     client_factory: Callable[[DeviceConfig], Any] = create_outlet_client,
+    keep_awake_manager: KeepAwakeManager | None = None,
 ) -> dict[str, DeviceSessionLogger]:
     """Run drift-compensated or clock-aligned telemetry polling across configured devices."""
+    manager = keep_awake_manager or KeepAwakeManager(
+        enabled=keep_awake and not once,
+        keep_display_on=keep_display_on,
+    )
     with ExitStack() as stack:
-        stack.enter_context(keep_system_awake(enabled=keep_awake and not once))
+        stack.enter_context(manager)
         return _run_tracker_loop(
             devices=devices,
             interval=interval,
@@ -747,6 +1017,7 @@ def run_tracker(
             resume_existing=resume_existing,
             stop_event=stop_event,
             client_factory=client_factory,
+            keep_awake_manager=manager,
         )
 
 
@@ -766,6 +1037,7 @@ def _run_tracker_loop(
     resume_existing: bool,
     stop_event: threading.Event | None,
     client_factory: Callable[[DeviceConfig], Any],
+    keep_awake_manager: KeepAwakeManager | None = None,
 ) -> dict[str, DeviceSessionLogger]:
     """Execute the polling loop while keep-awake context is active."""
     stop_flag = stop_event or threading.Event()
@@ -807,9 +1079,24 @@ def _run_tracker_loop(
     }
     clients: dict[str, Any] = {}
     next_tick = start_mono
+    expected_wake_mono: float | None = None
+    wake_stall_threshold = max(15.0, interval)
 
     try:
         while not stop_flag.is_set():
+            if keep_awake_manager is not None:
+                recreate_request = False
+                if expected_wake_mono is not None:
+                    overshoot = time.monotonic() - expected_wake_mono
+                    if overshoot > wake_stall_threshold:
+                        LOGGER.warning(
+                            "Detected %.1fs sleep/stall gap; refreshing Windows keep-awake state.",
+                            overshoot,
+                        )
+                        recreate_request = True
+                keep_awake_manager.refresh(recreate_request=recreate_request)
+                expected_wake_mono = None
+
             for cfg in devices:
                 if stop_flag.is_set():
                     break
@@ -881,6 +1168,7 @@ def _run_tracker_loop(
                     sleep_for = min(sleep_for, max(0.0, deadline_mono - now_mono))
 
             if sleep_for > 0:
+                expected_wake_mono = time.monotonic() + sleep_for
                 stop_flag.wait(sleep_for)
     finally:
         for client in clients.values():
@@ -983,6 +1271,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Allow Windows to sleep while idle (disables automatic keep-awake during tracking).",
     )
     parser.add_argument(
+        "--keep-display-on",
+        action="store_true",
+        help="Also prevent the Windows display from turning off while tracking.",
+    )
+    parser.add_argument(
         "--inspect",
         action="store_true",
         help="Print raw JSON status and decoded DPs once, then exit.",
@@ -1050,7 +1343,10 @@ def main(argv: list[str] | None = None) -> int:
         + ", ".join(f"{d.equipment} [{d.ip}, v{d.version}]" for d in devices)
     )
     if sys.platform == "win32" and not args.once and not args.allow_sleep:
-        print("Windows keep-awake active (system sleep paused until tracking stops; monitor may still turn off).")
+        if args.keep_display_on:
+            print("Windows keep-awake active (system and display sleep paused until tracking stops).")
+        else:
+            print("Windows keep-awake active (system sleep paused until tracking stops; monitor may still turn off).")
 
     started_mono = time.monotonic()
     loggers = run_tracker(
@@ -1067,6 +1363,7 @@ def main(argv: list[str] | None = None) -> int:
         once=args.once,
         resume_existing=args.resume,
         keep_awake=not args.allow_sleep,
+        keep_display_on=args.keep_display_on,
         stop_event=stop_event,
     )
     elapsed_min = (time.monotonic() - started_mono) / 60.0

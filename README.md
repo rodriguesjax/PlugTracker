@@ -113,7 +113,7 @@ By default (`--mode hourly`), each hour is saved in a separate CSV file under `l
 * **Single contiguous session file (`--mode session`):** `python tracker.py --mode session --equipment "Gaming_PC" --hours 9`
 * **24/7 daily-rotating mode (`--mode daily`):** `python tracker.py --mode daily` (rotates `logs/<plug>_YYYY-MM-DD.csv` at midnight)
 * **Specific plug from multi-plug `devices.json`:** `python tracker.py --device "Wipro 16A Plug" --equipment "Monitor"`
-* **Windows keep-awake:** Continuous runs automatically keep Windows awake (`SetThreadExecutionState`) so idle sleep won't interrupt overnight logging while still allowing the display to turn off (pass `--allow-sleep` to disable).
+* **Windows keep-awake:** Continuous runs automatically keep Windows awake (`SetThreadExecutionState` + `PowerCreateRequest`, refreshed on every poll and after sleep/AC transitions) while plugged into AC power, allowing the display to turn off (pass `--keep-display-on` to also keep the screen awake, or `--allow-sleep` to disable). On battery power, Windows Modern Standby enforces a ~5-minute limit and warns accordingly.
 
 ### CSV Output Columns
 | Column | Description |

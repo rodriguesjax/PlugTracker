@@ -393,6 +393,109 @@ class LoggerAndIntegrationTests(unittest.TestCase):
         if sys.platform == "win32":
             with tracker.keep_system_awake(enabled=True) as active:
                 self.assertTrue(active)
+            ac_status = tracker.get_windows_ac_online()
+            self.assertIn(ac_status, (True, False, None))
+
+    def test_keep_awake_manager_refreshes_across_polls_and_ac_transitions(self) -> None:
+        state_calls: list[int] = []
+        ac_sequence = [False, False, True]
+
+        class FakePowerRequest:
+            events: list[tuple[str, bool]] = []
+
+            def acquire(self, display_required: bool = False) -> bool:
+                FakePowerRequest.events.append(("acquire", display_required))
+                return True
+
+            def release(self) -> None:
+                FakePowerRequest.events.append(("release", False))
+
+        def fake_set_state(flags: int) -> int:
+            state_calls.append(flags)
+            return tracker.ES_CONTINUOUS
+
+        with tracker.KeepAwakeManager(
+            enabled=True,
+            keep_display_on=False,
+            set_state_fn=fake_set_state,
+            power_request_factory=FakePowerRequest,
+            ac_status_fn=lambda: ac_sequence.pop(0),
+        ) as mgr:
+            self.assertTrue(mgr.active)
+            self.assertTrue(mgr.refresh(recreate_request=False))
+            self.assertTrue(mgr.refresh(recreate_request=False))
+
+        expected_flag = tracker.ES_CONTINUOUS | tracker.ES_SYSTEM_REQUIRED
+        self.assertEqual(
+            state_calls,
+            [expected_flag, expected_flag, expected_flag, tracker.ES_CONTINUOUS],
+        )
+        # Acquired at startup, recreated on False -> True AC transition, released on exit
+        self.assertEqual(
+            FakePowerRequest.events,
+            [
+                ("acquire", False),
+                ("release", False),
+                ("acquire", False),
+                ("release", False),
+            ],
+        )
+
+    def test_run_tracker_refreshes_keep_awake_each_poll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = tracker.DeviceConfig(
+                name="Plug",
+                device_id="dev1",
+                local_key="key1",
+                ip="192.168.1.50",
+                version=3.3,
+                equipment="AC_Unit",
+            )
+            stop_event = threading.Event()
+            state_calls: list[int] = []
+
+            class StopAfterTwoPolls(FakeOutletClient):
+                def __init__(self) -> None:
+                    super().__init__(
+                        [
+                            {"dps": {"1": True, "18": 200, "19": 450, "20": 2300}},
+                            {"dps": {"1": True, "18": 200, "19": 460, "20": 2300}},
+                        ]
+                    )
+                    self._count = 0
+
+                def status(self) -> dict[str, Any]:
+                    self._count += 1
+                    res = super().status()
+                    if self._count >= 2:
+                        stop_event.set()
+                    return res
+
+            mgr = tracker.KeepAwakeManager(
+                enabled=True,
+                keep_display_on=True,
+                set_state_fn=lambda flags: (state_calls.append(flags), tracker.ES_CONTINUOUS)[1],
+            )
+            tracker.run_tracker(
+                devices=[cfg],
+                interval=0.01,
+                log_dir=Path(tmp) / "logs",
+                mode="session",
+                use_updatedps=False,
+                settle_delay=0.0,
+                once=False,
+                align_clock=False,
+                stop_event=stop_event,
+                client_factory=lambda _c: StopAfterTwoPolls(),
+                keep_awake_manager=mgr,
+            )
+            expected_flag = (
+                tracker.ES_CONTINUOUS | tracker.ES_SYSTEM_REQUIRED | tracker.ES_DISPLAY_REQUIRED
+            )
+            self.assertEqual(
+                state_calls,
+                [expected_flag, expected_flag, expected_flag, tracker.ES_CONTINUOUS],
+            )
 
     def test_gap_guard_skips_oversized_outage_integration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -630,14 +733,16 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(defaults.interval, 30.0)
         self.assertEqual(defaults.mode, "hourly")
         self.assertFalse(defaults.allow_sleep)
+        self.assertFalse(defaults.keep_display_on)
 
         t_args = tracker.build_arg_parser().parse_args(
-            ["--equipment", "AC", "--interval", "10", "--hours", "9", "--rate", "8.5"]
+            ["--equipment", "AC", "--interval", "10", "--hours", "9", "--rate", "8.5", "--keep-display-on"]
         )
         self.assertEqual(t_args.equipment, "AC")
         self.assertEqual(t_args.interval, 10.0)
         self.assertEqual(t_args.hours, 9.0)
         self.assertEqual(t_args.rate, 8.5)
+        self.assertTrue(t_args.keep_display_on)
 
         a_args = analyze.build_arg_parser().parse_args(
             ["logs/*.csv", "--rate", "8.5", "--currency", "INR", "--hours", "9"]
